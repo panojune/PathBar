@@ -1,0 +1,92 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version (e.g. 1.0.0). Leave empty to use vsixmanifest version.'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup MSBuild
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Resolve version
+        id: version
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF -like 'refs/tags/v*') {
+            $version = $env:GITHUB_REF -replace '^refs/tags/v', ''
+          }
+          elseif ($env:INPUT_VERSION) {
+            $version = $env:INPUT_VERSION
+          }
+          else {
+            $manifest = [xml](Get-Content Source/source.extension.vsixmanifest)
+            $version = $manifest.PackageManifest.Metadata.Identity.Version
+          }
+          if ($version -notmatch '^\d+\.\d+\.\d+(\.\d+)?$') {
+            throw "Invalid version: $version"
+          }
+          Write-Host "Resolved version: $version"
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+
+      - name: Update vsixmanifest version
+        shell: pwsh
+        run: |
+          $path = 'Source/source.extension.vsixmanifest'
+          $manifest = [xml](Get-Content $path)
+          $manifest.PackageManifest.Metadata.Identity.Version = '${{ steps.version.outputs.version }}'
+          $manifest.Save((Resolve-Path $path))
+          Write-Host "Updated manifest version to ${{ steps.version.outputs.version }}"
+
+      - name: Restore
+        run: dotnet restore Source/PathBar.csproj
+
+      - name: Build VSIX
+        run: msbuild Source/PathBar.csproj /t:Rebuild /p:Configuration=Release /p:DeployExtension=false /v:minimal
+
+      - name: Locate VSIX
+        id: vsix
+        shell: pwsh
+        run: |
+          $vsix = Get-ChildItem -Path Source/bin/Release -Recurse -Filter PathBar.vsix | Select-Object -First 1
+          if (-not $vsix) { throw "PathBar.vsix not found" }
+          Write-Host "Found: $($vsix.FullName)"
+          "path=$($vsix.FullName)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PathBar-${{ steps.version.outputs.version }}
+          path: ${{ steps.vsix.outputs.path }}
+
+      - name: Create Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: PathBar v${{ steps.version.outputs.version }}
+          tag_name: ${{ github.ref_name }}
+          generate_release_notes: true
+          files: ${{ steps.vsix.outputs.path }}
